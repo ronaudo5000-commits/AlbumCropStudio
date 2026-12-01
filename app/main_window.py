@@ -7803,10 +7803,15 @@ class MainWindow(QMainWindow):
                 )
             )
 
+
     def save_current_page_rects(self):
         if self.current_page_index < 0:
             return
 
+        # PhotoCanvasから編集状態をまとめて取得する
+        state = self.preview_area.capture_edit_state()
+
+        # 通常枠は従来のコピー形式を維持する
         self.page_rects[
             self.current_page_index
         ] = list(
@@ -7815,36 +7820,26 @@ class MainWindow(QMainWindow):
 
         self.page_angles[
             self.current_page_index
-        ] = list(
-            self.preview_area.rect_angles
-        )
+        ] = state["angles"]
 
         self.page_aspect_modes[
             self.current_page_index
-        ] = list(
-            self.preview_area.rect_aspect_modes
-        )
+        ] = state["aspect_modes"]
 
         self.page_group_ids[
             self.current_page_index
-        ] = list(
-            self.preview_area.rect_group_ids
-        )
+        ] = state["group_ids"]
 
         self.page_mosaic_rects[
             self.current_page_index
-        ] = [
-            tuple(rect)
-            for rect in self.preview_area.mosaic_rects
-        ]
+        ] = state["mosaic_rects"]
 
         self.page_mosaic_angles[
             self.current_page_index
-        ] = list(
-            self.preview_area.mosaic_rect_angles
-        )
+        ] = state["mosaic_angles"]
 
         self.update_current_page_list_item_text()
+
 
     def build_project_data(self):
         self.save_current_page_rects()

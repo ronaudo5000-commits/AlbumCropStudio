@@ -419,18 +419,6 @@ class PhotoCanvas(QWidget):
             callback()
 
     def redo(self):
-
-        # 枠編集のUndoが完了したことを外部へ通知
-        callback = getattr(
-            self,
-            "undo_completed_callback",
-            None,
-        )
-
-        if callable(callback):
-            callback()
-
-    def redo(self):
         if self.external_redo_callback is not None:
             if self.external_redo_callback():
                 return
