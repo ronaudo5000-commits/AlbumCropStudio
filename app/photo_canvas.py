@@ -276,30 +276,105 @@ class PhotoCanvas(QWidget):
         self.selected_rects.clear()
         self.update()
 
+
+    def capture_edit_state(self):
+        """現在の編集状態を独立したデータとして取得する。"""
+        return {
+            "rects": [
+                tuple(rect)
+                for rect in self.rects
+            ],
+            "angles": list(
+                self.rect_angles
+            ),
+            "aspect_modes": list(
+                self.rect_aspect_modes
+            ),
+            "group_ids": list(
+                self.rect_group_ids
+            ),
+            "mosaic_rects": [
+                tuple(rect)
+                for rect in self.mosaic_rects
+            ],
+            "mosaic_angles": list(
+                self.mosaic_rect_angles
+            ),
+        }
+
+
+    def restore_edit_state(self, state):
+        """保存済みの編集状態を復元する。"""
+        self.rects = [
+            tuple(rect)
+            for rect in state.get("rects", [])
+        ]
+        self.rect_angles = list(
+            state.get("angles", [])
+        )
+        self.rect_aspect_modes = list(
+            state.get("aspect_modes", [])
+        )
+        self.rect_group_ids = list(
+            state.get("group_ids", [])
+        )
+        self.mosaic_rects = [
+            tuple(rect)
+            for rect in state.get("mosaic_rects", [])
+        ]
+        self.mosaic_rect_angles = list(
+            state.get("mosaic_angles", [])
+        )
+
+        # モザイク角度の数を枠数に合わせる
+        while len(self.mosaic_rect_angles) < len(self.mosaic_rects):
+            self.mosaic_rect_angles.append(0.0)
+        self.mosaic_rect_angles = self.mosaic_rect_angles[
+            :len(self.mosaic_rects)
+        ]
+
+        # 通常の切り抜き枠の付属情報を揃える
+        while len(self.rect_angles) < len(self.rects):
+            self.rect_angles.append(0.0)
+        self.rect_angles = self.rect_angles[:len(self.rects)]
+
+        while len(self.rect_aspect_modes) < len(self.rects):
+            self.rect_aspect_modes.append("free")
+        self.rect_aspect_modes = self.rect_aspect_modes[
+            :len(self.rects)
+        ]
+
+        while len(self.rect_group_ids) < len(self.rects):
+            self.rect_group_ids.append(None)
+        self.rect_group_ids = self.rect_group_ids[
+            :len(self.rects)
+        ]
+
+        # 編集途中の操作状態を解除する
+        self.selected_rect = -1
+        self.selected_rects.clear()
+        self.dragging = False
+        self.adding_rect = False
+        self.resizing = False
+        self.rotating = False
+
+        self.selected_mosaic_rect = -1
+        self.adding_mosaic_rect = False
+        self.mosaic_dragging = False
+        self.mosaic_drag_undo_saved = False
+        self.mosaic_resizing = False
+        self.mosaic_resize_handle = None
+        self.mosaic_resize_start_rect = None
+        self.mosaic_resize_undo_saved = False
+
+        self.rects_changed.emit()
+        self.update()
+
+
+
     def save_undo_state(self):
         self.undo_stack.append(
-            {
-                "rects": [
-                    tuple(rect)
-                    for rect in self.rects
-                ],
-                "angles": list(
-                    self.rect_angles
-                ),
-                "aspect_modes": list(
-                    self.rect_aspect_modes
-                ),
-                "group_ids": list(
-                    self.rect_group_ids
-                ),
-                "mosaic_rects": [
-                    tuple(rect)
-                    for rect in self.mosaic_rects
-                ],
-                "mosaic_angles": list(
-                    self.mosaic_rect_angles
-                ),
-            }
+            self.capture_edit_state()
         )
 
         if len(self.undo_stack) > 30:
@@ -326,156 +401,24 @@ class PhotoCanvas(QWidget):
             return
 
         self.redo_stack.append(
-            {
-                "rects": [
-                    tuple(rect)
-                    for rect in self.rects
-                ],
-                "angles": list(
-                    self.rect_angles
-                ),
-                "aspect_modes": list(
-                    self.rect_aspect_modes
-                ),
-                "group_ids": list(
-                    self.rect_group_ids
-                ),
-                "mosaic_rects": [
-                    tuple(rect)
-                    for rect in self.mosaic_rects
-                ],
-                "mosaic_angles": list(
-                    self.mosaic_rect_angles
-                ),
-            }
+            self.capture_edit_state()
         )
 
         state = self.undo_stack.pop()
 
-        self.rects = [
-            tuple(rect)
-            for rect in state.get(
-                "rects",
-                [],
-            )
-        ]
+        self.restore_edit_state(state)
 
-        self.rect_angles = list(
-            state.get(
-                "angles",
-                [],
-            )
+        # 枠編集のUndoが完了したことを外部へ通知
+        callback = getattr(
+            self,
+            "undo_completed_callback",
+            None,
         )
 
-        self.rect_aspect_modes = list(
-            state.get(
-                "aspect_modes",
-                [],
-            )
-        )
+        if callable(callback):
+            callback()
 
-        self.rect_group_ids = list(
-            state.get(
-                "group_ids",
-                [],
-            )
-        )
-
-        self.mosaic_rects = [
-            tuple(rect)
-            for rect in state.get(
-                "mosaic_rects",
-                [],
-            )
-        ]
-
-        self.mosaic_rect_angles = list(
-            state.get(
-                "mosaic_angles",
-                [],
-            )
-        )
-
-        while (
-            len(self.mosaic_rect_angles)
-            < len(self.mosaic_rects)
-        ):
-            self.mosaic_rect_angles.append(
-                0.0
-            )
-
-        if (
-            len(self.mosaic_rect_angles)
-            > len(self.mosaic_rects)
-        ):
-            self.mosaic_rect_angles = (
-                self.mosaic_rect_angles[
-                    :len(self.mosaic_rects)
-                ]
-            )
-
-        while len(self.rect_angles) < len(self.rects):
-            self.rect_angles.append(0.0)
-
-        if len(self.rect_angles) > len(self.rects):
-            self.rect_angles = self.rect_angles[
-                :len(self.rects)
-            ]
-
-        while (
-            len(self.rect_aspect_modes)
-            < len(self.rects)
-        ):
-            self.rect_aspect_modes.append(
-                "free"
-            )
-
-        if (
-            len(self.rect_aspect_modes)
-            > len(self.rects)
-        ):
-            self.rect_aspect_modes = (
-                self.rect_aspect_modes[
-                    :len(self.rects)
-                ]
-            )
-
-        while (
-            len(self.rect_group_ids)
-            < len(self.rects)
-        ):
-            self.rect_group_ids.append(
-                None
-            )
-
-        if (
-            len(self.rect_group_ids)
-            > len(self.rects)
-        ):
-            self.rect_group_ids = (
-                self.rect_group_ids[
-                    :len(self.rects)
-                ]
-            )
-
-        self.selected_rect = -1
-        self.selected_rects.clear()
-        self.dragging = False
-        self.adding_rect = False
-        self.resizing = False
-        self.rotating = False
-
-        self.selected_mosaic_rect = -1
-        self.adding_mosaic_rect = False
-        self.mosaic_dragging = False
-        self.mosaic_drag_undo_saved = False
-        self.mosaic_resizing = False
-        self.mosaic_resize_handle = None
-        self.mosaic_resize_start_rect = None
-        self.mosaic_resize_undo_saved = False
-
-        self.rects_changed.emit()
-        self.update()
+    def redo(self):
 
         # 枠編集のUndoが完了したことを外部へ通知
         callback = getattr(
@@ -496,156 +439,13 @@ class PhotoCanvas(QWidget):
             return
 
         self.undo_stack.append(
-            {
-                "rects": [
-                    tuple(rect)
-                    for rect in self.rects
-                ],
-                "angles": list(
-                    self.rect_angles
-                ),
-                "aspect_modes": list(
-                    self.rect_aspect_modes
-                ),
-                "group_ids": list(
-                    self.rect_group_ids
-                ),
-                "mosaic_rects": [
-                    tuple(rect)
-                    for rect in self.mosaic_rects
-                ],
-                "mosaic_angles": list(
-                    self.mosaic_rect_angles
-                ),
-            }
+            self.capture_edit_state()
         )
+
 
         state = self.redo_stack.pop()
 
-        self.rects = [
-            tuple(rect)
-            for rect in state.get(
-                "rects",
-                [],
-            )
-        ]
-
-        self.rect_angles = list(
-            state.get(
-                "angles",
-                [],
-            )
-        )
-
-        self.rect_aspect_modes = list(
-            state.get(
-                "aspect_modes",
-                [],
-            )
-        )
-
-        self.rect_group_ids = list(
-            state.get(
-                "group_ids",
-                [],
-            )
-        )
-
-        self.mosaic_rects = [
-            tuple(rect)
-            for rect in state.get(
-                "mosaic_rects",
-                [],
-            )
-        ]
-
-        self.mosaic_rect_angles = list(
-            state.get(
-                "mosaic_angles",
-                [],
-            )
-        )
-
-        while (
-            len(self.mosaic_rect_angles)
-            < len(self.mosaic_rects)
-        ):
-            self.mosaic_rect_angles.append(
-                0.0
-            )
-
-        if (
-            len(self.mosaic_rect_angles)
-            > len(self.mosaic_rects)
-        ):
-            self.mosaic_rect_angles = (
-                self.mosaic_rect_angles[
-                    :len(self.mosaic_rects)
-                ]
-            )
-
-        while len(self.rect_angles) < len(self.rects):
-            self.rect_angles.append(0.0)
-
-        if len(self.rect_angles) > len(self.rects):
-            self.rect_angles = self.rect_angles[
-                :len(self.rects)
-            ]
-
-        while (
-            len(self.rect_aspect_modes)
-            < len(self.rects)
-        ):
-            self.rect_aspect_modes.append(
-                "free"
-            )
-
-        if (
-            len(self.rect_aspect_modes)
-            > len(self.rects)
-        ):
-            self.rect_aspect_modes = (
-                self.rect_aspect_modes[
-                    :len(self.rects)
-                ]
-            )
-
-        while (
-            len(self.rect_group_ids)
-            < len(self.rects)
-        ):
-            self.rect_group_ids.append(
-                None
-            )
-
-        if (
-            len(self.rect_group_ids)
-            > len(self.rects)
-        ):
-            self.rect_group_ids = (
-                self.rect_group_ids[
-                    :len(self.rects)
-                ]
-            )
-
-        self.selected_rect = -1
-        self.selected_rects.clear()
-        self.dragging = False
-        self.adding_rect = False
-        self.resizing = False
-        self.rotating = False
-
-        self.selected_mosaic_rect = -1
-        self.adding_mosaic_rect = False
-        self.mosaic_dragging = False
-        self.mosaic_drag_undo_saved = False
-        self.mosaic_resizing = False
-        self.mosaic_resize_handle = None
-        self.mosaic_resize_start_rect = None
-        self.mosaic_resize_undo_saved = False
-
-        self.rects_changed.emit()
-        self.update()
+        self.restore_edit_state(state)
 
         # 枠編集のRedoが完了したことを外部へ通知
         callback = getattr(
@@ -656,6 +456,7 @@ class PhotoCanvas(QWidget):
 
         if callable(callback):
             callback()
+
 
     def set_add_mode(self, enabled):
         self.add_mode = enabled
