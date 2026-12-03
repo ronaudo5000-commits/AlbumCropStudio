@@ -4083,19 +4083,25 @@ class MainWindow(QMainWindow):
                 )
             )
 
+
             saved_angles = self.page_angles.get(
                 self.current_page_index,
                 [],
             )
 
+            # 保存済みデータと表示用データを独立させる
+            import copy
+
             self.preview_area.set_rects(
-                list(saved_rects),
+                copy.deepcopy(saved_rects),
                 group_ids=saved_group_ids,
             )
 
             self.preview_area.rect_angles = list(
                 saved_angles
             )
+
+
 
             while len(
                 self.preview_area.rect_angles
@@ -4297,18 +4303,23 @@ class MainWindow(QMainWindow):
 
             return
 
+
         self.detected_rects = (
             detected_rects
         )
 
+        # 自動検出結果と画面編集用データの参照共有を防ぐ
+        import copy
+
         self.preview_area.set_rects(
-            list(detected_rects)
+            copy.deepcopy(detected_rects)
         )
 
         self.preview_area.rect_angles = [
             0.0
             for _ in detected_rects
         ]
+
 
         self.preview_area.rect_aspect_modes = [
             "free"
@@ -7804,17 +7815,21 @@ class MainWindow(QMainWindow):
             )
 
 
+
     def save_current_page_rects(self):
         if self.current_page_index < 0:
             return
 
+        import copy
+
         # PhotoCanvasから編集状態をまとめて取得する
         state = self.preview_area.capture_edit_state()
 
-        # 通常枠は従来のコピー形式を維持する
+        # 通常枠は内部のリストも独立してコピーする
+        # 元のリスト・タプルの形式は変更しない
         self.page_rects[
             self.current_page_index
-        ] = list(
+        ] = copy.deepcopy(
             self.preview_area.rects
         )
 
@@ -7839,6 +7854,7 @@ class MainWindow(QMainWindow):
         ] = state["mosaic_angles"]
 
         self.update_current_page_list_item_text()
+
 
 
     def build_project_data(self):
@@ -9417,19 +9433,24 @@ class MainWindow(QMainWindow):
             )
         )
 
+
         saved_angles = self.page_angles.get(
             self.current_page_index,
             [],
         )
 
+        # プロジェクト内の保存データと編集用データを分離する
+        import copy
+
         self.preview_area.set_rects(
-            list(saved_rects),
+            copy.deepcopy(saved_rects),
             group_ids=saved_group_ids,
         )
 
         self.preview_area.rect_angles = list(
             saved_angles
         )
+
 
         while len(
             self.preview_area.rect_angles
@@ -9543,6 +9564,7 @@ class MainWindow(QMainWindow):
             ]
         )
 
+
         saved_rects = self.page_rects.get(
             self.current_page_index,
             [],
@@ -9555,14 +9577,18 @@ class MainWindow(QMainWindow):
             )
         )
 
+        # 保存済みデータと表示用データの参照共有を防ぐ
+        import copy
+
         self.preview_area.set_rects(
-            saved_rects,
+            copy.deepcopy(saved_rects),
             group_ids=saved_group_ids,
         )
 
         self.detected_rects = list(
             saved_rects
         )
+
 
         saved_angles = self.page_angles.get(
             self.current_page_index,
@@ -10138,7 +10164,11 @@ class MainWindow(QMainWindow):
             ]
         )
 
-        saved_rects = list(
+
+        import copy
+
+        # ページ削除後の表示用データを独立してコピーする
+        saved_rects = copy.deepcopy(
             self.page_rects.get(
                 self.current_page_index,
                 [],
@@ -10160,6 +10190,7 @@ class MainWindow(QMainWindow):
         self.detected_rects = list(
             saved_rects
         )
+
 
         saved_angles = list(
             self.page_angles.get(
@@ -10681,6 +10712,7 @@ class MainWindow(QMainWindow):
             self.image_paths[self.current_page_index]
         )
 
+
         saved_rects = self.page_rects.get(
             self.current_page_index,
             [],
@@ -10693,14 +10725,18 @@ class MainWindow(QMainWindow):
             )
         )
 
+        # 復元したページの保存データと表示用データを分離
+        import copy
+
         self.preview_area.set_rects(
-            list(saved_rects),
+            copy.deepcopy(saved_rects),
             group_ids=saved_group_ids,
         )
 
         self.detected_rects = list(
             saved_rects
         )
+
 
         saved_angles = self.page_angles.get(
             self.current_page_index,
@@ -11294,6 +11330,7 @@ class MainWindow(QMainWindow):
             self.image_paths[self.current_page_index]
         )
 
+
         saved_rects = self.page_rects.get(
             self.current_page_index,
             [],
@@ -11306,14 +11343,18 @@ class MainWindow(QMainWindow):
             )
         )
 
+        # 保存済みデータと表示用データの参照共有を防ぐ
+        import copy
+
         self.preview_area.set_rects(
-            saved_rects,
+            copy.deepcopy(saved_rects),
             group_ids=saved_group_ids,
         )
 
         self.detected_rects = list(
             saved_rects
         )
+
 
         saved_angles = self.page_angles.get(
             self.current_page_index,
@@ -11363,6 +11404,7 @@ class MainWindow(QMainWindow):
             self.image_paths[self.current_page_index]
         )
 
+
         saved_rects = self.page_rects.get(
             self.current_page_index,
             [],
@@ -11375,14 +11417,18 @@ class MainWindow(QMainWindow):
             )
         )
 
+        # 保存済みデータと表示用データの参照共有を防ぐ
+        import copy
+
         self.preview_area.set_rects(
-            saved_rects,
+            copy.deepcopy(saved_rects),
             group_ids=saved_group_ids,
         )
 
         self.detected_rects = list(
             saved_rects
         )
+
 
         saved_angles = self.page_angles.get(
             self.current_page_index,
@@ -11652,12 +11698,18 @@ class MainWindow(QMainWindow):
                 False
             )
 
+
     def show_image(self):
         if self.current_pixmap is None:
             return
 
+        import copy
+
         self.preview_area.set_image(self.current_pixmap)
-        self.preview_area.set_rects(self.detected_rects)
+        self.preview_area.set_rects(
+            copy.deepcopy(self.detected_rects)
+        )
+
 
     def detect_photos(self):
         if not self.current_image_path:
