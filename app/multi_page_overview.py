@@ -170,8 +170,100 @@ class MultiPageOverview(QWidget):
             row = index // 2
             column = index % 2
 
+
             self.grid.addWidget(
                 card,
                 row,
                 column,
             )
+
+
+    def enable_first_page_edit_trial(self, image_path):
+        """試験用：1枚目の画像表示を編集用キャンバスに置き換える。"""
+        from app.photo_canvas import PhotoCanvas
+
+        item = self.grid.itemAtPosition(0, 0)
+
+        if item is None:
+            return None
+
+        card = item.widget()
+
+        if card is None:
+            return None
+
+        layout = card.layout()
+
+        if layout is None or layout.count() == 0:
+            return None
+
+        old_label = layout.itemAt(0).widget()
+
+        if old_label is None:
+            return None
+
+        # すでに編集用キャンバスなら再生成しない
+        if isinstance(old_label, PhotoCanvas):
+            return old_label
+
+
+        # 編集座標を元画像に一致させるため、
+        # ここでは縮小読み込みを行わない
+        reader = QImageReader(str(image_path))
+        reader.setAutoTransform(True)
+
+        image = reader.read()
+
+        if image.isNull():
+            return None
+
+        canvas = PhotoCanvas()
+        canvas.setMinimumHeight(350)
+        canvas.set_image(QPixmap.fromImage(image))
+
+        layout.replaceWidget(old_label, canvas)
+
+        old_label.hide()
+        old_label.deleteLater()
+
+        return canvas
+
+
+    def get_page_canvas(self, page_index):
+        """指定ページの現在有効な編集用キャンバスを取得する。"""
+        from app.photo_canvas import PhotoCanvas
+
+        if (
+            type(page_index) is not int
+            or page_index < 0
+        ):
+            return None
+
+        row = page_index // 2
+        column = page_index % 2
+
+        item = self.grid.itemAtPosition(
+            row,
+            column,
+        )
+
+        if item is None:
+            return None
+
+        card = item.widget()
+
+        if card is None:
+            return None
+
+        layout = card.layout()
+
+        if layout is None or layout.count() == 0:
+            return None
+
+        widget = layout.itemAt(0).widget()
+
+        if not isinstance(widget, PhotoCanvas):
+            return None
+
+        return widget
+

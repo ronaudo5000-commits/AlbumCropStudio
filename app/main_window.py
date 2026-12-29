@@ -5041,6 +5041,13 @@ class MainWindow(QMainWindow):
                 skipped_by_limit += 1
                 continue
 
+            # 実際に画像を追加する場合のみ、
+            # 古い複数枚表示キャンバスを無効化する
+            if not new_file_paths:
+                self.set_central_view_mode("single")
+
+                self.multi_page_overview.set_pages([])
+
             self.image_paths.append(
                 file_path
             )
@@ -5985,14 +5992,75 @@ class MainWindow(QMainWindow):
                 )
                 return
 
+            # 複数枚表示へ切り替える前に、
+            # 現在のページの編集状態を保存する
+            self.save_current_page_rects()
+
+
             # 現在のページ一覧から最大5枚を表示
             self.multi_page_overview.set_pages(
                 self.image_paths[:5]
             )
 
+            # 試験機能：1枚目だけ編集状態を表示する
+            canvas = (
+                self.multi_page_overview
+                .enable_first_page_edit_trial(
+                    self.image_paths[0]
+                )
+            )
+
+
+            if canvas is not None:
+                state = self.get_page_edit_state(0)
+
+                if state is not None:
+                    canvas.restore_edit_state(state)
+
+
+                # 同期処理の完成までは表示専用とする
+                from PySide6.QtCore import Qt
+
+                canvas.setAttribute(
+                    Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                    True,
+                )
+                canvas.setFocusPolicy(
+                    Qt.FocusPolicy.NoFocus
+                )
+
+                # 接続時点のページ固有IDを取得する
+                page_item = self.page_list.item(0)
+
+                page_id_role = (
+                    Qt.ItemDataRole.UserRole.value + 1
+                )
+
+                page_id = (
+                    page_item.data(page_id_role)
+                    if page_item is not None
+                    else None
+                )
+
+                # 安全確認を経由して編集状態を同期する
+                if (
+                    state is not None
+                    and isinstance(page_id, str)
+                    and page_id
+                ):
+                    canvas.rects_changed.connect(
+                        lambda c=canvas, pid=page_id:
+                        self.sync_registered_multi_page_edit_state(
+                            0,
+                            pid,
+                            c,
+                        )
+                    )
             self.central_view_stack.setCurrentWidget(
                 self.multi_page_scroll
             )
+
+
 
             self.multi_view_button.setChecked(
                 True
@@ -7487,7 +7555,11 @@ class MainWindow(QMainWindow):
             0 <= original_page_index
             < len(self.image_paths)
         ):
-            saved_rects = list(
+
+            import copy
+
+            # 一括貼り付け後の表示用データを独立してコピーする
+            saved_rects = copy.deepcopy(
                 self.page_rects.get(
                     original_page_index,
                     [],
@@ -7500,6 +7572,7 @@ class MainWindow(QMainWindow):
                     [],
                 )
             )
+
 
             self.preview_area.set_rects(
                 saved_rects,
@@ -7816,42 +7889,209 @@ class MainWindow(QMainWindow):
 
 
 
-    def save_current_page_rects(self):
-        if self.current_page_index < 0:
-            return
+    def get_page_edit_state(self, page_index):
+        """指定ページの保存済み編集状態を取得する。"""
+        if not (
+            0 <= page_index < len(self.image_paths)
+        ):
+            return None
 
         import copy
 
-        # PhotoCanvasから編集状態をまとめて取得する
-        state = self.preview_area.capture_edit_state()
-
-        # 通常枠は内部のリストも独立してコピーする
-        # 元のリスト・タプルの形式は変更しない
-        self.page_rects[
-            self.current_page_index
-        ] = copy.deepcopy(
-            self.preview_area.rects
+        return copy.deepcopy(
+            {
+                "rects": self.page_rects.get(
+                    page_index, []
+                ),
+                "angles": self.page_angles.get(
+                    page_index, []
+                ),
+                "aspect_modes": self.page_aspect_modes.get(
+                    page_index, []
+                ),
+                "group_ids": self.page_group_ids.get(
+                    page_index, []
+                ),
+                "mosaic_rects": self.page_mosaic_rects.get(
+                    page_index, []
+                ),
+                "mosaic_angles": self.page_mosaic_angles.get(
+                    page_index, []
+                ),
+            }
         )
 
-        self.page_angles[
-            self.current_page_index
-        ] = state["angles"]
+    def save_page_edit_state(self, page_index, canvas):
+        """指定ページに指定キャンバスの編集状態を保存する。"""
 
-        self.page_aspect_modes[
-            self.current_page_index
-        ] = state["aspect_modes"]
+        if not (
+            0 <= page_index < len(self.image_paths)
+        ):
+            return False
 
-        self.page_group_ids[
-            self.current_page_index
-        ] = state["group_ids"]
+        import copy
 
-        self.page_mosaic_rects[
-            self.current_page_index
-        ] = state["mosaic_rects"]
+        state = canvas.capture_edit_state()
 
-        self.page_mosaic_angles[
-            self.current_page_index
-        ] = state["mosaic_angles"]
+        # 通常枠は元のリスト・タプル形式を保持する
+        self.page_rects[page_index] = copy.deepcopy(
+            canvas.rects
+        )
+
+        self.page_angles[page_index] = state["angles"]
+        self.page_aspect_modes[page_index] = state[
+            "aspect_modes"
+        ]
+        self.page_group_ids[page_index] = state[
+            "group_ids"
+        ]
+        self.page_mosaic_rects[page_index] = state[
+            "mosaic_rects"
+        ]
+        self.page_mosaic_angles[page_index] = state[
+            "mosaic_angles"
+        ]
+
+        return True
+
+
+    def sync_multi_page_edit_state(self, page_index, canvas):
+        """複数枚表示側の編集状態を保存・同期する。"""
+        if not self.save_page_edit_state(
+            page_index,
+            canvas,
+        ):
+            return False
+
+        # 現在選択中のページと異なる場合は、
+        # 1枚表示側のキャンバスを変更しない
+        if page_index != self.current_page_index:
+            return True
+
+        state = self.get_page_edit_state(
+            page_index
+        )
+
+        if state is None:
+            return False
+
+        # 同期中の信号による意図しない処理を防ぐ
+        previous_blocked = (
+            self.preview_area.blockSignals(True)
+        )
+
+        try:
+            self.preview_area.restore_edit_state(
+                state
+            )
+        finally:
+            self.preview_area.blockSignals(
+                previous_blocked
+            )
+
+        return True
+
+
+    def sync_registered_multi_page_edit_state(
+        self,
+        page_index,
+        page_id,
+        canvas,
+    ):
+        """現在有効なページとキャンバスだけを同期する。"""
+
+        # 1枚表示中に届いた古い通知は処理しない
+        if (
+            self.central_view_stack.currentWidget()
+            is not self.multi_page_scroll
+        ):
+            return False
+
+        # ページ番号の有効性を確認する
+        if (
+            type(page_index) is not int
+            or not 0 <= page_index < len(self.image_paths)
+        ):
+            return False
+
+        # ページ固有IDが存在することを確認する
+        if (
+            not isinstance(page_id, str)
+            or not page_id
+        ):
+            return False
+
+        page_item = self.page_list.item(
+            page_index
+        )
+
+        if page_item is None:
+            return False
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        # 同じページ番号でも別の画像なら保存しない
+        if page_item.data(page_id_role) != page_id:
+            return False
+
+        # 古いキャンバスからの通知を拒否する
+        if canvas is None:
+            return False
+
+        current_canvas = (
+            self.multi_page_overview.get_page_canvas(
+                page_index
+            )
+        )
+
+        if current_canvas is not canvas:
+            return False
+
+        # すべての安全確認が通った場合のみ同期する
+        if not self.sync_multi_page_edit_state(
+            page_index,
+            canvas,
+        ):
+            return False
+
+        # 編集状態の保存・同期に成功した場合のみ、
+        # プロジェクトを未保存状態として扱う
+        self.mark_project_modified()
+
+        if page_index == self.current_page_index:
+            import copy
+
+            # 現在ページの表示用データも同期する
+            self.detected_rects = copy.deepcopy(
+                self.preview_area.rects
+            )
+
+            # 左側のサムネイルと枠数表示を更新する
+            self.update_current_page_list_item_text()
+
+            # 右側の切り抜きプレビューを更新する
+            self.update_crop_preview()
+
+        else:
+            # 別ページを編集した場合は、
+            # 対象ページのサムネイルだけを更新する
+            self.update_page_thumbnail_overlay(
+                page_index
+            )
+
+            self.update_export_button_state()
+
+        return True
+
+
+    def save_current_page_rects(self):
+        if not self.save_page_edit_state(
+            self.current_page_index,
+            self.preview_area,
+        ):
+            return
 
         self.update_current_page_list_item_text()
 
@@ -9067,6 +9307,12 @@ class MainWindow(QMainWindow):
             )
             return
 
+        # プロジェクト切り替え前に
+        # 古い複数枚表示キャンバスを無効化する
+        self.set_central_view_mode("single")
+
+        self.multi_page_overview.set_pages([])
+
         # 現在の状態をいったん初期化
         self.image_paths = []
         self.page_rects = {}
@@ -9821,6 +10067,12 @@ class MainWindow(QMainWindow):
         if not deleted_group:
             return
 
+        # ページ番号が変化する前に、
+        # 古い複数枚表示キャンバスを無効化する
+        self.set_central_view_mode("single")
+
+        self.multi_page_overview.set_pages([])
+
         deleting_all_pages = (
             len(delete_row_set)
             >= len(old_image_paths)
@@ -10291,6 +10543,12 @@ class MainWindow(QMainWindow):
                     "page already exists"
                 )
                 return
+
+        # ページ復元によってページ番号が変化する前に、
+        # 古い複数枚表示キャンバスを無効化する
+        self.set_central_view_mode("single")
+
+        self.multi_page_overview.set_pages([])
 
         deleted = self.deleted_pages_stack.pop()
 
@@ -11463,31 +11721,6 @@ class MainWindow(QMainWindow):
 
         self.update_page_label()
 
-    def get_cached_pixmap(
-        self,
-        file_path,
-    ):
-        cache_key = str(
-            Path(file_path)
-        )
-
-        pixmap = self.pixmap_cache.get(
-            cache_key
-        )
-
-        if pixmap is None:
-            return None
-
-        # 最近使った画像として末尾へ移動
-        self.pixmap_cache.pop(
-            cache_key
-        )
-
-        self.pixmap_cache[
-            cache_key
-        ] = pixmap
-
-        return pixmap
 
     def store_pixmap_cache(
         self,
@@ -11962,14 +12195,19 @@ class MainWindow(QMainWindow):
             aspect_modes
         )
 
+
         self.preview_area.selected_rect = -1
 
-        self.detected_rects = list(
+        # 手動配置した枠と検出結果の参照共有を防ぐ
+        import copy
+
+        self.detected_rects = copy.deepcopy(
             rects
         )
 
         self.preview_area.rects_changed.emit()
         self.preview_area.update()
+
 
         self.update_current_rect_count_status()
 
@@ -12038,18 +12276,23 @@ class MainWindow(QMainWindow):
             None
         )
 
+
         self.preview_area.set_rects(
             new_rects,
             group_ids=new_group_ids,
         )
 
-        self.detected_rects = list(
+        # コピー後の検出結果データを編集用データから独立させる
+        import copy
+
+        self.detected_rects = copy.deepcopy(
             new_rects
         )
 
         self.save_current_page_rects()
 
         self.update_current_rect_count_status()
+
 
     def toggle_add_mode(self):
         self.preview_area.set_add_mode(
