@@ -601,6 +601,156 @@ class PageListWidget(QListWidget):
             True
         )
 
+    def indexAt(self, point):
+        """サムネイルの表示範囲とクリック判定を一致させる。"""
+
+        # Qtの標準判定を優先する
+        index = super().indexAt(point)
+
+        if index.isValid():
+            return index
+
+        # サムネイル表示以外では従来の判定を使用する
+        if (
+            self.viewMode()
+            != QListView.ViewMode.IconMode
+            or not self.viewport().rect().contains(point)
+        ):
+            return index
+
+        matched_item = None
+
+        # 標準判定で取得できなかった場合に限り、
+        # 実際のサムネイルの表示範囲を確認する
+        for row in range(self.count()):
+            item = self.item(row)
+
+            if item is None or item.isHidden():
+                continue
+
+            item_rect = self.visualItemRect(item)
+
+            if not item_rect.contains(point):
+                continue
+
+            # 複数の項目が重なっている場合は誤選択を防ぐ
+            if matched_item is not None:
+                return index
+
+            matched_item = item
+
+        if matched_item is not None:
+            return self.indexFromItem(matched_item)
+
+        return index
+
+    def setSelection(self, rect, command):
+        """サムネイルの表示範囲に基づいて選択状態を同期する。"""
+
+        # コンパクト表示ではQtの標準処理を使用する
+        if (
+            self.viewMode()
+            != QListView.ViewMode.IconMode
+        ):
+            super().setSelection(
+                rect,
+                command,
+            )
+            return
+
+        selection_model = self.selectionModel()
+
+        if selection_model is None:
+            super().setSelection(
+                rect,
+                command,
+            )
+            return
+
+        # ---------------------------------
+        # 単一点のクリック
+        # ---------------------------------
+        if (
+            rect.width() == 1
+            and rect.height() == 1
+        ):
+            point = rect.center()
+
+            native_index = super().indexAt(point)
+            actual_index = self.indexAt(point)
+
+            if (
+                not native_index.isValid()
+                and actual_index.isValid()
+            ):
+                selection_model.select(
+                    actual_index,
+                    command,
+                )
+
+                self.viewport().update()
+                return
+
+            # 正常なクリックは従来どおり処理する
+            super().setSelection(
+                rect,
+                command,
+            )
+            return
+
+        # ---------------------------------
+        # Shiftキーなどによる範囲選択
+        # ---------------------------------
+        from PySide6.QtCore import QItemSelection
+
+        selection_rect = rect.normalized()
+
+        selection = QItemSelection()
+
+        for row in range(self.count()):
+            item = self.item(row)
+
+            if item is None or item.isHidden():
+                continue
+
+            flags = item.flags()
+
+            if not (
+                flags & Qt.ItemFlag.ItemIsSelectable
+            ):
+                continue
+
+            if not (
+                flags & Qt.ItemFlag.ItemIsEnabled
+            ):
+                continue
+
+            item_rect = self.visualItemRect(item)
+
+            if not item_rect.intersects(
+                selection_rect
+            ):
+                continue
+
+            index = self.indexFromItem(item)
+
+            if not index.isValid():
+                continue
+
+            selection.select(
+                index,
+                index,
+            )
+
+        # Qtが指定した選択方法を維持して、
+        # 対象ページをまとめて選択する
+        selection_model.select(
+            selection,
+            command,
+        )
+
+        self.viewport().update()
+
     def paintEvent(self, event):
         super().paintEvent(event)
 
@@ -5970,6 +6120,7 @@ class MainWindow(QMainWindow):
     def prepare_multi_page_edit_canvas(
         self,
         page_index,
+        reused_pixmap=None,
     ):
         """指定ページの編集用キャンバスを準備する。"""
 
@@ -6009,10 +6160,14 @@ class MainWindow(QMainWindow):
         if not isinstance(state, dict):
             return None
 
-        # 共通処理から編集用画像を取得する
-        pixmap = self.get_or_load_edit_pixmap(
-            self.image_paths[page_index]
-        )
+        # 読み込み済み画像があれば優先して再利用する
+        pixmap = reused_pixmap
+
+        # 再利用できる画像がない場合だけ読み込む
+        if pixmap is None or pixmap.isNull():
+            pixmap = self.get_or_load_edit_pixmap(
+                self.image_paths[page_index]
+            )
 
         if pixmap is None:
             return None
@@ -6220,8 +6375,81 @@ class MainWindow(QMainWindow):
             # 現在表示するページ一覧を取得する
             display_paths = self.image_paths[:5]
 
+            current_paths = tuple(
+                str(path)
+                for path in display_paths
+            )
+
+            reusable_pixmaps = {}
+
+            # 前回と同じ画像構成の場合だけ再利用を検討する
+            previous_paths = getattr(
+                self,
+                "_multi_page_pixmap_source_paths",
+                (),
+            )
+
+            if previous_paths == current_paths:
+
+                page_id_role = (
+                    Qt.ItemDataRole.UserRole.value + 1
+                )
+
+                for page_index in range(
+                    len(display_paths)
+                ):
+                    canvas = (
+                        self.multi_page_overview
+                        .get_page_canvas(page_index)
+                    )
+
+                    page_item = self.page_list.item(
+                        page_index
+                    )
+
+                    if canvas is None or page_item is None:
+                        continue
+
+                    page_id = page_item.data(
+                        page_id_role
+                    )
+
+                    if (
+                        not isinstance(page_id, str)
+                        or not page_id
+                    ):
+                        continue
+
+                    # ページ番号と固有IDが一致することを確認する
+                    registration = getattr(
+                        canvas,
+                        "_multi_page_registration",
+                        None,
+                    )
+
+                    if registration != (
+                        page_index,
+                        page_id,
+                    ):
+                        continue
+
+                    pixmap = canvas.pixmap
+
+                    if (
+                        pixmap is None
+                        or pixmap.isNull()
+                    ):
+                        continue
+
+                    # 既存画像を再利用するために保持する
+                    reusable_pixmaps[page_index] = (
+                        QPixmap(pixmap)
+                    )
+
+            # 従来どおり表示環境を再構築する
             self.multi_page_overview.set_pages(
-                display_paths
+                display_paths,
+                load_preview_images=False,
             )
 
             # 表示対象の全ページに編集環境を準備する
@@ -6229,8 +6457,24 @@ class MainWindow(QMainWindow):
                 len(display_paths)
             ):
                 self.prepare_multi_page_edit_canvas(
-                    page_index
+                    page_index,
+                    reused_pixmap=(
+                        reusable_pixmaps.get(
+                            page_index
+                        )
+                    ),
                 )
+
+            # 次回の画像再利用に備えて表示構成を保持する
+            self._multi_page_pixmap_source_paths = (
+                current_paths
+            )
+
+            print(
+                "[MULTI PIXMAP REUSE] "
+                f"reused={len(reusable_pixmaps)} "
+                f"total={len(display_paths)}"
+            )
 
             self.central_view_stack.setCurrentWidget(
                 self.multi_page_scroll

@@ -91,7 +91,11 @@ class MultiPageOverview(QWidget):
         self.grid.setColumnStretch(0, 1)
         self.grid.setColumnStretch(1, 1)
 
-    def set_pages(self, image_paths):
+    def set_pages(
+        self,
+        image_paths,
+        load_preview_images=True,
+    ):
         # 既存の表示内容を破棄する
         while self.grid.count():
             item = self.grid.takeAt(0)
@@ -118,31 +122,40 @@ class MultiPageOverview(QWidget):
 
             image_label = FitImageLabel()
 
-            reader = QImageReader(
-                str(image_path)
-            )
-
-            reader.setAutoTransform(True)
-
-            source_size = reader.size()
-
-            if source_size.isValid():
-                scaled_size = source_size.scaled(
-                    QSize(900, 650),
-                    Qt.AspectRatioMode.KeepAspectRatio,
+            # 閲覧用画像が必要な場合だけ縮小読み込みする
+            if load_preview_images:
+                reader = QImageReader(
+                    str(image_path)
                 )
 
-                reader.setScaledSize(scaled_size)
+                reader.setAutoTransform(True)
 
-            image = reader.read()
+                source_size = reader.size()
 
-            if not image.isNull():
-                pixmap = QPixmap.fromImage(image)
+                if source_size.isValid():
+                    scaled_size = source_size.scaled(
+                        QSize(900, 650),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                    )
 
-                image_label.set_source_pixmap(
-                    pixmap
-                )
+                    reader.setScaledSize(scaled_size)
+
+                image = reader.read()
+
+                if not image.isNull():
+                    pixmap = QPixmap.fromImage(image)
+
+                    image_label.set_source_pixmap(
+                        pixmap
+                    )
+                else:
+                    image_label.setText(
+                        "画像を表示できません"
+                    )
+
             else:
+                # 編集用キャンバスに置き換わるため、
+                # ここでは画像ファイルを読み込まない
                 image_label.setText(
                     "画像を表示できません"
                 )
