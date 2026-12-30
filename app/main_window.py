@@ -87,6 +87,7 @@ from app.export_worker import (
 )
 from app.detection_worker import DetectionWorker
 from app.thumbnail_worker import ThumbnailWorker
+from app.edit_image_worker import EditImageLoadController
 
 
 MIN_SUPPORTED_PROJECT_FORMAT_VERSION = 1
@@ -1793,6 +1794,31 @@ class MainWindow(QMainWindow):
         self.thumbnail_worker = None
         self.thumbnail_running = False
         self.thumbnail_pending_paths = []
+
+        # ---------------------------------
+        # 編集用画像の非同期読み込み管理
+        # ---------------------------------
+        self.edit_image_load_controller = (
+            EditImageLoadController(self)
+        )
+
+        self._multi_page_load_generation = 0
+
+        self._multi_page_load_queue = []
+
+        self._multi_page_active_request = None
+
+        self.edit_image_load_controller.image_ready.connect(
+            self.on_multi_page_image_ready
+        )
+
+        self.edit_image_load_controller.failed.connect(
+            self.on_multi_page_image_failed
+        )
+
+        self.edit_image_load_controller.finished.connect(
+            self.on_multi_page_image_finished
+        )
 
         # ---------------------------------
         # PDF別プロセス変換
@@ -6302,6 +6328,262 @@ class MainWindow(QMainWindow):
 
         return canvas
 
+    def queue_multi_page_image_load(self, page_index):
+        """指定ページを画像読み込みキューへ追加する。"""
+
+        if (
+            type(page_index) is not int
+            or not 0 <= page_index < len(self.image_paths)
+        ):
+            return False
+
+        page_item = self.page_list.item(
+            page_index
+        )
+
+        if page_item is None:
+            return False
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        page_id = page_item.data(
+            page_id_role
+        )
+
+        if (
+            not isinstance(page_id, str)
+            or not page_id
+        ):
+            return False
+
+        request = (
+            self._multi_page_load_generation,
+            page_index,
+            page_id,
+            str(self.image_paths[page_index]),
+        )
+
+        self._multi_page_load_queue.append(
+            request
+        )
+
+        return True
+
+
+    def is_current_multi_page_load_request(self, request):
+        """読み込み対象が現在も有効か確認する。"""
+
+        if request is None:
+            return False
+
+        generation, page_index, page_id, file_path = (
+            request
+        )
+
+        if generation != self._multi_page_load_generation:
+            return False
+
+        if (
+            self.central_view_stack.currentWidget()
+            is not self.multi_page_scroll
+        ):
+            return False
+
+        if not (
+            0 <= page_index < len(self.image_paths)
+        ):
+            return False
+
+        if str(self.image_paths[page_index]) != file_path:
+            return False
+
+        page_item = self.page_list.item(
+            page_index
+        )
+
+        if page_item is None:
+            return False
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        if page_item.data(page_id_role) != page_id:
+            return False
+
+        # すでに準備済みのページは再読み込みしない
+        if (
+            self.multi_page_overview.get_page_canvas(
+                page_index
+            )
+            is not None
+        ):
+            return False
+
+        return True
+
+
+    def start_next_multi_page_image_load(self):
+        """キューから次の画像1枚の読み込みを開始する。"""
+
+        if self.edit_image_load_controller.is_busy():
+            return
+
+        while self._multi_page_load_queue:
+
+            request = self._multi_page_load_queue.pop(0)
+
+            if not self.is_current_multi_page_load_request(
+                request
+            ):
+                continue
+
+            self._multi_page_active_request = request
+
+            file_path = request[3]
+
+            if self.edit_image_load_controller.start(
+                file_path
+            ):
+                return
+
+            self._multi_page_active_request = None
+
+            self._multi_page_load_queue.insert(
+                0,
+                request,
+            )
+
+            return
+
+
+    def on_multi_page_image_ready(
+        self,
+        file_path,
+        width,
+        height,
+        data,
+    ):
+        """読み込み済み画像を対象ページへ反映する。"""
+
+        request = self._multi_page_active_request
+
+        if not self.is_current_multi_page_load_request(
+            request
+        ):
+            return
+
+        if file_path != request[3]:
+            return
+
+        page_index = request[1]
+
+        try:
+            if (
+                width <= 0
+                or height <= 0
+                or len(data) != width * height * 3
+            ):
+                raise ValueError(
+                    "Invalid RGB image data"
+                )
+
+            qimage = QImage(
+                data,
+                width,
+                height,
+                width * 3,
+                QImage.Format.Format_RGB888,
+            )
+
+            pixmap = QPixmap.fromImage(
+                qimage
+            )
+
+            if pixmap.isNull():
+                raise ValueError(
+                    "Invalid image pixmap"
+                )
+
+            self.store_pixmap_cache(
+                file_path,
+                pixmap,
+            )
+
+            canvas = self.prepare_multi_page_edit_canvas(
+                page_index,
+                reused_pixmap=pixmap,
+            )
+
+            if canvas is None:
+                raise RuntimeError(
+                    "Canvas preparation failed"
+                )
+
+            print(
+                "[MULTI PAGE IMAGE READY] "
+                f"page={page_index + 1}"
+            )
+
+        except Exception:
+
+            traceback.print_exc()
+
+            self.multi_page_overview.set_page_load_failed(
+                page_index
+            )
+
+
+    def on_multi_page_image_failed(
+        self,
+        file_path,
+        message,
+    ):
+        """画像読み込みの失敗を対象ページに表示する。"""
+
+        request = self._multi_page_active_request
+
+        if not self.is_current_multi_page_load_request(
+            request
+        ):
+            return
+
+        if file_path != request[3]:
+            return
+
+        page_index = request[1]
+
+        self.multi_page_overview.set_page_load_failed(
+            page_index
+        )
+
+        print(
+            "[MULTI PAGE IMAGE FAILED] "
+            f"page={page_index + 1} "
+            f"error={message}"
+        )
+
+
+    def on_multi_page_image_finished(self):
+        """読み込み完了後に次のページへ進む。"""
+
+        self._multi_page_active_request = None
+
+        self.start_next_multi_page_image_load()
+
+
+    def cancel_multi_page_image_loading(self):
+        """待機中の要求と古い読み込み結果を無効化する。"""
+
+        self._multi_page_load_generation += 1
+
+        self._multi_page_load_queue.clear()
+
+        self.edit_image_load_controller.cancel()
+
+
     def set_central_view_mode(self, mode):
         if mode == "multi":
             # バックグラウンド処理中の表示切り替えを防ぐ
@@ -6371,6 +6653,9 @@ class MainWindow(QMainWindow):
                     )
 
                 return
+
+            # 以前の読み込み要求を無効化する
+            self.cancel_multi_page_image_loading()
 
             # 現在表示するページ一覧を取得する
             display_paths = self.image_paths[:5]
@@ -6446,24 +6731,58 @@ class MainWindow(QMainWindow):
                         QPixmap(pixmap)
                     )
 
-            # 従来どおり表示環境を再構築する
+            # 画像を読み込まずに表示領域だけを準備する
             self.multi_page_overview.set_pages(
                 display_paths,
                 load_preview_images=False,
+                show_loading_placeholders=True,
             )
 
-            # 表示対象の全ページに編集環境を準備する
-            for page_index in range(
-                len(display_paths)
+            # 読み込み済み画像を優先して表示する
+            for page_index, image_path in enumerate(
+                display_paths
             ):
-                self.prepare_multi_page_edit_canvas(
-                    page_index,
-                    reused_pixmap=(
-                        reusable_pixmaps.get(
+                pixmap = reusable_pixmaps.get(
+                    page_index
+                )
+
+                # 再利用できる画像がなければ
+                # 共通キャッシュを確認する
+                if pixmap is None:
+                    pixmap = self.get_cached_pixmap(
+                        image_path
+                    )
+
+                if (
+                    pixmap is not None
+                    and not pixmap.isNull()
+                ):
+                    # 読み込み済み画像は直ちに表示する
+                    canvas = (
+                        self.prepare_multi_page_edit_canvas(
+                            page_index,
+                            reused_pixmap=pixmap,
+                        )
+                    )
+
+                    if canvas is None:
+                        self.multi_page_overview.set_page_load_failed(
                             page_index
                         )
-                    ),
-                )
+
+                else:
+                    # 未読み込み画像は処理キューへ追加する
+                    if not self.queue_multi_page_image_load(
+                        page_index
+                    ):
+                        self.multi_page_overview.set_page_load_failed(
+                            page_index
+                        )
+
+            print(
+                "[MULTI PAGE LOAD QUEUED] "
+                f"pages={len(self._multi_page_load_queue)}"
+            )
 
             # 次回の画像再利用に備えて表示構成を保持する
             self._multi_page_pixmap_source_paths = (
@@ -6489,7 +6808,16 @@ class MainWindow(QMainWindow):
             self.update_edit_group_for_view_mode()
             self.update_edit_menu_state()
 
+            # 画面切り替え後にバックグラウンド読み込みを開始する
+            QTimer.singleShot(
+                0,
+                self.start_next_multi_page_image_load,
+            )
+
         elif mode == "single":
+
+            self.cancel_multi_page_image_loading()
+
             self.central_view_stack.setCurrentWidget(
                 self.preview_area
             )
@@ -12773,31 +13101,25 @@ class MainWindow(QMainWindow):
             return pixmap
 
         try:
-            with Image.open(
+            from app.edit_image_loader import (
+                load_edit_rgb_data,
+            )
+
+            w, h, data = load_edit_rgb_data(
                 path
-            ) as source_image:
-                image = source_image.convert(
-                    "RGB"
-                )
+            )
 
-                w, h = image.size
+            qimage = QImage(
+                data,
+                w,
+                h,
+                w * 3,
+                QImage.Format.Format_RGB888,
+            )
 
-                data = image.tobytes(
-                    "raw",
-                    "RGB",
-                )
-
-                qimage = QImage(
-                    data,
-                    w,
-                    h,
-                    w * 3,
-                    QImage.Format.Format_RGB888,
-                )
-
-                pixmap = QPixmap.fromImage(
-                    qimage
-                )
+            pixmap = QPixmap.fromImage(
+                qimage
+            )
 
         except Exception:
             print(
@@ -14662,6 +14984,27 @@ class MainWindow(QMainWindow):
             return
 
         if not self.confirm_discard_changes():
+            event.ignore()
+            return
+
+        # ---------------------------------
+        # 編集用画像の読み込みを安全に停止する
+        # ---------------------------------
+        self.cancel_multi_page_image_loading()
+
+        if not self.edit_image_load_controller.shutdown(
+            5000
+        ):
+            QMessageBox.information(
+                self,
+                self.tr("画像を読み込み中"),
+                self.tr(
+                    "現在、編集用画像の読み込みを実行しています。\n\n"
+                    "処理が停止してから、"
+                    "もう一度終了してください。"
+                ),
+            )
+
             event.ignore()
             return
 

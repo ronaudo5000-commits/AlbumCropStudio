@@ -95,6 +95,7 @@ class MultiPageOverview(QWidget):
         self,
         image_paths,
         load_preview_images=True,
+        show_loading_placeholders=False,
     ):
         # 既存の表示内容を破棄する
         while self.grid.count():
@@ -156,9 +157,14 @@ class MultiPageOverview(QWidget):
             else:
                 # 編集用キャンバスに置き換わるため、
                 # ここでは画像ファイルを読み込まない
-                image_label.setText(
-                    "画像を表示できません"
-                )
+                if show_loading_placeholders:
+                    image_label.setText(
+                        self.tr("読み込み中...")
+                    )
+                else:
+                    image_label.setText(
+                        self.tr("画像を表示できません")
+                    )
 
             title = QLabel(
                 f"{index + 1:02d}  "
@@ -189,6 +195,53 @@ class MultiPageOverview(QWidget):
                 row,
                 column,
             )
+
+
+    def set_page_load_failed(self, page_index):
+        """指定ページの読み込み失敗を表示する。"""
+
+        if (
+            type(page_index) is not int
+            or page_index < 0
+        ):
+            return False
+
+        row = page_index // 2
+        column = page_index % 2
+
+        item = self.grid.itemAtPosition(
+            row,
+            column,
+        )
+
+        if item is None:
+            return False
+
+        card = item.widget()
+
+        if card is None:
+            return False
+
+        layout = card.layout()
+
+        if layout is None or layout.count() == 0:
+            return False
+
+        widget = layout.itemAt(0).widget()
+
+        # 読み込み済みの編集用キャンバスは変更しない
+        if not isinstance(widget, FitImageLabel):
+            return False
+
+        # すでに閲覧用画像がある場合も変更しない
+        if widget.source_pixmap is not None:
+            return False
+
+        widget.setText(
+            self.tr("画像を表示できません")
+        )
+
+        return True
 
 
     def enable_page_edit_canvas(
