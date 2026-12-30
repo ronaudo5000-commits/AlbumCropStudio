@@ -178,11 +178,35 @@ class MultiPageOverview(QWidget):
             )
 
 
-    def enable_first_page_edit_trial(self, image_path):
-        """試験用：1枚目の画像表示を編集用キャンバスに置き換える。"""
+    def enable_page_edit_canvas(
+        self,
+        page_index,
+        pixmap,
+    ):
+        """指定ページを編集用キャンバスに置き換える。"""
+
         from app.photo_canvas import PhotoCanvas
 
-        item = self.grid.itemAtPosition(0, 0)
+        if (
+            type(page_index) is not int
+            or page_index < 0
+        ):
+            return None
+
+        if (
+            not isinstance(pixmap, QPixmap)
+            or pixmap.isNull()
+        ):
+            return None
+
+        # ページ番号から現在の2列表示上の位置を求める
+        row = page_index // 2
+        column = page_index % 2
+
+        item = self.grid.itemAtPosition(
+            row,
+            column,
+        )
 
         if item is None:
             return None
@@ -206,20 +230,10 @@ class MultiPageOverview(QWidget):
         if isinstance(old_label, PhotoCanvas):
             return old_label
 
-
-        # 編集座標を元画像に一致させるため、
-        # ここでは縮小読み込みを行わない
-        reader = QImageReader(str(image_path))
-        reader.setAutoTransform(True)
-
-        image = reader.read()
-
-        if image.isNull():
-            return None
-
+        # MainWindow側で取得した元画像を使用する
         canvas = PhotoCanvas()
         canvas.setMinimumHeight(350)
-        canvas.set_image(QPixmap.fromImage(image))
+        canvas.set_image(pixmap)
 
         layout.replaceWidget(old_label, canvas)
 
@@ -227,6 +241,15 @@ class MultiPageOverview(QWidget):
         old_label.deleteLater()
 
         return canvas
+
+
+    def enable_first_page_edit_trial(self, pixmap):
+        """従来の1枚目の試験機能を共通処理へ接続する。"""
+
+        return self.enable_page_edit_canvas(
+            0,
+            pixmap,
+        )
 
 
     def get_page_canvas(self, page_index):

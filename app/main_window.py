@@ -1623,6 +1623,7 @@ class MainWindow(QMainWindow):
         self.export_process_stderr_buffer = ""
 
         self.export_running = False
+        self.export_preparing = False
         self.export_paused = False
         self.export_page_progress = {}
 
@@ -2209,109 +2210,10 @@ class MainWindow(QMainWindow):
 
 
         def record_canvas_undo_event():
-            # 一括貼り付けは共通履歴へ
-            # 1操作として登録する予定のため、
-            # 通常の枠編集として二重登録しない
-            if self.bulk_paste_in_progress:
-                return
-
-            import uuid
-
-            page_index = self.current_page_index
-
-
-            if not (
-                0 <= page_index < len(self.image_paths)
-            ):
-                return
-
-            page_item = self.page_list.item(
-                page_index
+            return self.record_page_rect_undo_state(
+                self.current_page_index,
+                self.preview_area,
             )
-
-            if page_item is None:
-                return
-
-            # 既存のUserRoleは書き出し対象フラグに使用中。
-            # その次のロールにページ固有IDを保存する。
-            page_id_role = (
-                Qt.ItemDataRole.UserRole.value + 1
-            )
-
-            page_id = page_item.data(
-                page_id_role
-            )
-
-            if not page_id:
-                page_id = uuid.uuid4().hex
-
-                page_item.setData(
-                    page_id_role,
-                    page_id,
-                )
-
-            import copy
-
-            # PhotoCanvasが保存した編集前の状態を取得
-            before_state = None
-
-            if self.preview_area.undo_stack:
-                before_state = copy.deepcopy(
-                    self.preview_area.undo_stack[-1]
-                )
-
-            # 次の編集開始時に、直前の編集結果を確定する
-            previous_entry = self.undo_history.peek_undo()
-
-            if (
-                previous_entry is not None
-                and previous_entry.get("type") == "rect_edit"
-                and previous_entry.get("page_id") == page_id
-                and previous_entry.get("after") is None
-                and before_state is not None
-            ):
-                previous_entry["after"] = copy.deepcopy(
-                    before_state
-                )
-
-                print(
-                    "[UNDO SNAPSHOT COMPLETED] "
-                    f"after={len(previous_entry['after']['rects'])}"
-                )
-
-            self._canvas_undo_events.append(
-                {
-                    "type": "rect_edit",
-                    "page_id": page_id,
-                    "page_index": page_index,
-                    "image_path": self.image_paths[page_index],
-                    "before": before_state,
-                }
-            )
-
-            # 準備段階の記録件数を制限
-            if len(self._canvas_undo_events) > 30:
-                self._canvas_undo_events.pop(0)
-
-            # 新しい共通Undo履歴にも編集操作を登録
-            import copy
-
-            self.undo_history.record(
-                copy.deepcopy(
-                    self._canvas_undo_events[-1]
-                )
-            )
-
-            # 一時診断：登録された操作の種類を確認
-            latest_entry = self.undo_history.peek_undo()
-
-            print(
-                "[UNDO HISTORY RECORD]",
-                latest_entry["type"],
-            )
-
-            # 新しい枠編集後、Undo/Redoの有効状態を更新
-            self.update_edit_menu_state()
 
         self.preview_area.undo_state_saved_callback = (
             record_canvas_undo_event
@@ -2365,6 +2267,9 @@ class MainWindow(QMainWindow):
             # 共通履歴をRedo側へ移す
             self.undo_history.commit_undo()
 
+            # Undo完了後にメニューとショートカットを更新する
+            self.update_edit_menu_state()
+
             print(
                 "[UNDO HISTORY SYNC] "
                 "rect edit moved to redo"
@@ -2414,6 +2319,9 @@ class MainWindow(QMainWindow):
                 return
 
             self.undo_history.commit_redo()
+
+            # Redo完了後にメニューとショートカットを更新する
+            self.update_edit_menu_state()
 
             print(
                 "[UNDO HISTORY SYNC] "
@@ -5976,8 +5884,301 @@ class MainWindow(QMainWindow):
 
         self.update_current_rect_count_status()
 
+    def finalize_current_page_rect_undo_state(self):
+        """現在ページの未確定な枠編集履歴を確定する。"""
+
+        entry = self.undo_history.peek_undo()
+
+        # 確定が必要な履歴がなければ何もしない
+        if (
+            entry is None
+            or entry.get("type") != "rect_edit"
+            or entry.get("after") is not None
+        ):
+            return True
+
+        if not isinstance(entry.get("before"), dict):
+            return False
+
+        if not (
+            0 <= self.current_page_index
+            < len(self.image_paths)
+        ):
+            return False
+
+        page_item = self.page_list.item(
+            self.current_page_index
+        )
+
+        if page_item is None:
+            return False
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        current_page_id = page_item.data(
+            page_id_role
+        )
+
+        # 別ページの履歴を誤って確定しない
+        if (
+            not current_page_id
+            or current_page_id != entry.get("page_id")
+        ):
+            return False
+
+        import copy
+
+        # 現在のキャンバスから編集後状態を取得する
+        state = self.preview_area.capture_edit_state()
+
+        if not isinstance(state, dict):
+            return False
+
+        entry["after"] = copy.deepcopy(
+            state
+        )
+
+        print(
+            "[UNDO MULTI VIEW SNAPSHOT] "
+            f"before={len(entry['before']['rects'])} "
+            f"after={len(entry['after']['rects'])}"
+        )
+
+        self.update_edit_menu_state()
+
+        return True
+
+    def update_edit_group_for_view_mode(self):
+        """表示モードに応じて切り抜き編集エリアを制御する。"""
+
+        single_view_active = (
+            self.central_view_stack.currentWidget()
+            is self.preview_area
+        )
+
+        has_image = (
+            bool(self.image_paths)
+            and self.current_pixmap is not None
+        )
+
+        self.edit_group.setEnabled(
+            single_view_active and has_image
+        )
+
+    def prepare_multi_page_edit_canvas(
+        self,
+        page_index,
+    ):
+        """指定ページの編集用キャンバスを準備する。"""
+
+        if (
+            type(page_index) is not int
+            or not 0 <= page_index < len(self.image_paths)
+        ):
+            return None
+
+        # ページ固有IDを取得する
+        page_item = self.page_list.item(
+            page_index
+        )
+
+        if page_item is None:
+            return None
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        page_id = page_item.data(
+            page_id_role
+        )
+
+        if (
+            not isinstance(page_id, str)
+            or not page_id
+        ):
+            return None
+
+        # 保存済み編集状態を取得する
+        state = self.get_page_edit_state(
+            page_index
+        )
+
+        if not isinstance(state, dict):
+            return None
+
+        # 共通処理から編集用画像を取得する
+        pixmap = self.get_or_load_edit_pixmap(
+            self.image_paths[page_index]
+        )
+
+        if pixmap is None:
+            return None
+
+        canvas = (
+            self.multi_page_overview
+            .enable_page_edit_canvas(
+                page_index,
+                pixmap,
+            )
+        )
+
+        if canvas is None:
+            return None
+
+        # 同じキャンバスへの信号の重複接続を防ぐ
+        registration = getattr(
+            canvas,
+            "_multi_page_registration",
+            None,
+        )
+
+        if registration == (page_index, page_id):
+            return canvas
+
+        # 安全確認が完了するまでは表示専用とする
+        canvas.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+            True,
+        )
+
+        canvas.setFocusPolicy(
+            Qt.FocusPolicy.NoFocus
+        )
+
+        # 別ページとして登録済みのキャンバスは再利用しない
+        if registration is not None:
+            return None
+
+        # 信号接続前に保存済み編集状態を復元する
+        previous_blocked = canvas.blockSignals(True)
+
+        try:
+            canvas.restore_edit_state(
+                state
+            )
+
+        finally:
+            canvas.blockSignals(
+                previous_blocked
+            )
+
+        # 編集状態をページ別データへ同期する
+        canvas.rects_changed.connect(
+            lambda idx=page_index, c=canvas, pid=page_id:
+            self.sync_registered_multi_page_edit_state(
+                idx,
+                pid,
+                c,
+            )
+        )
+
+        # 編集前の状態を一時保持する
+        canvas.undo_state_saved_callback = (
+            lambda idx=page_index, c=canvas, pid=page_id:
+            self.record_registered_multi_page_undo_state(
+                idx,
+                pid,
+                c,
+            )
+        )
+
+        # キャンバスからのUndoを共通処理へ渡す
+        canvas.external_undo_callback = (
+            lambda idx=page_index, c=canvas, pid=page_id:
+            self.dispatch_registered_multi_page_history_action(
+                idx,
+                pid,
+                c,
+                "undo",
+            )
+        )
+
+        # キャンバスからのRedoを共通処理へ渡す
+        canvas.external_redo_callback = (
+            lambda idx=page_index, c=canvas, pid=page_id:
+            self.dispatch_registered_multi_page_history_action(
+                idx,
+                pid,
+                c,
+                "redo",
+            )
+        )
+
+        # 共通Undo履歴の有効状態を取得する
+        canvas.external_undo_available_callback = (
+            lambda idx=page_index, c=canvas, pid=page_id:
+            self.is_registered_multi_page_history_available(
+                idx,
+                pid,
+                c,
+                "undo",
+            )
+        )
+
+        # 共通Redo履歴の有効状態を取得する
+        canvas.external_redo_available_callback = (
+            lambda idx=page_index, c=canvas, pid=page_id:
+            self.is_registered_multi_page_history_available(
+                idx,
+                pid,
+                c,
+                "redo",
+            )
+        )
+
+        # 登録済みのページ番号と固有IDを保持する
+        canvas._multi_page_registration = (
+            page_index,
+            page_id,
+        )
+
+        # 安全確認と信号接続が完了したため直接編集を有効化
+        canvas.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+            False,
+        )
+
+        canvas.setFocusPolicy(
+            Qt.FocusPolicy.StrongFocus
+        )
+
+        return canvas
+
     def set_central_view_mode(self, mode):
         if mode == "multi":
+            # バックグラウンド処理中の表示切り替えを防ぐ
+            if (
+                self.detection_running
+                or self.export_preparing
+                or self.export_running
+                or self.export_process is not None
+                or self.current_export_job is not None
+                or bool(self.export_queue)
+                or self.bulk_paste_in_progress
+            ):
+                if (
+                    self.central_view_stack.currentWidget()
+                    is self.multi_page_scroll
+                ):
+                    self.multi_view_button.setChecked(
+                        True
+                    )
+                else:
+                    self.single_view_button.setChecked(
+                        True
+                    )
+
+                self.status_label.setText(
+                    self.tr(
+                        "処理中は複数枚表示へ切り替えられません。"
+                    )
+                )
+
+                return
+
             if not self.image_paths:
                 QMessageBox.information(
                     self,
@@ -5996,66 +6197,41 @@ class MainWindow(QMainWindow):
             # 現在のページの編集状態を保存する
             self.save_current_page_rects()
 
-
-            # 現在のページ一覧から最大5枚を表示
-            self.multi_page_overview.set_pages(
-                self.image_paths[:5]
-            )
-
-            # 試験機能：1枚目だけ編集状態を表示する
-            canvas = (
-                self.multi_page_overview
-                .enable_first_page_edit_trial(
-                    self.image_paths[0]
-                )
-            )
-
-
-            if canvas is not None:
-                state = self.get_page_edit_state(0)
-
-                if state is not None:
-                    canvas.restore_edit_state(state)
-
-
-                # 同期処理の完成までは表示専用とする
-                from PySide6.QtCore import Qt
-
-                canvas.setAttribute(
-                    Qt.WidgetAttribute.WA_TransparentForMouseEvents,
-                    True,
-                )
-                canvas.setFocusPolicy(
-                    Qt.FocusPolicy.NoFocus
+            # 未確定の枠編集履歴を確定する
+            if not self.finalize_current_page_rect_undo_state():
+                print(
+                    "[UNDO MULTI VIEW SNAPSHOT FAILED]"
                 )
 
-                # 接続時点のページ固有IDを取得する
-                page_item = self.page_list.item(0)
-
-                page_id_role = (
-                    Qt.ItemDataRole.UserRole.value + 1
-                )
-
-                page_id = (
-                    page_item.data(page_id_role)
-                    if page_item is not None
-                    else None
-                )
-
-                # 安全確認を経由して編集状態を同期する
                 if (
-                    state is not None
-                    and isinstance(page_id, str)
-                    and page_id
+                    self.central_view_stack.currentWidget()
+                    is self.multi_page_scroll
                 ):
-                    canvas.rects_changed.connect(
-                        lambda c=canvas, pid=page_id:
-                        self.sync_registered_multi_page_edit_state(
-                            0,
-                            pid,
-                            c,
-                        )
+                    self.multi_view_button.setChecked(
+                        True
                     )
+                else:
+                    self.single_view_button.setChecked(
+                        True
+                    )
+
+                return
+
+            # 現在表示するページ一覧を取得する
+            display_paths = self.image_paths[:5]
+
+            self.multi_page_overview.set_pages(
+                display_paths
+            )
+
+            # 表示対象の全ページに編集環境を準備する
+            for page_index in range(
+                len(display_paths)
+            ):
+                self.prepare_multi_page_edit_canvas(
+                    page_index
+                )
+
             self.central_view_stack.setCurrentWidget(
                 self.multi_page_scroll
             )
@@ -6066,6 +6242,9 @@ class MainWindow(QMainWindow):
                 True
             )
 
+            self.update_edit_group_for_view_mode()
+            self.update_edit_menu_state()
+
         elif mode == "single":
             self.central_view_stack.setCurrentWidget(
                 self.preview_area
@@ -6074,6 +6253,9 @@ class MainWindow(QMainWindow):
             self.single_view_button.setChecked(
                 True
             )
+
+            self.update_edit_group_for_view_mode()
+            self.update_edit_menu_state()
 
     def show_multi_page_overview(self):
         # 画像がない場合は一覧を開かない
@@ -6359,6 +6541,20 @@ class MainWindow(QMainWindow):
             self.undo_history.peek_undo()
         )
 
+        common_rect_undo_available = (
+            common_undo_entry is not None
+            and common_undo_entry.get("type") == "rect_edit"
+            and isinstance(
+                common_undo_entry.get("before"),
+                dict,
+            )
+            and isinstance(
+                common_undo_entry.get("after"),
+                dict,
+            )
+            and bool(common_undo_entry.get("page_id"))
+        )
+
         common_bulk_undo_available = (
             common_undo_entry is not None
             and common_undo_entry.get("type") == "bulk_paste"
@@ -6372,6 +6568,7 @@ class MainWindow(QMainWindow):
         undo_available = (
             bool(self.preview_area.undo_stack)
             or self.has_bulk_paste_undo()
+            or common_rect_undo_available
             or common_bulk_undo_available
             or common_page_delete_undo_available
         )
@@ -6437,17 +6634,42 @@ class MainWindow(QMainWindow):
             redo_available
         )
 
+        # 現段階では切り取り・コピーを
+        # 1枚表示中に限って有効にする
+        single_view_active = (
+            self.central_view_stack.currentWidget()
+            is self.preview_area
+        )
+
         self.cut_action.setEnabled(
             has_selected_rects
+            and single_view_active
         )
 
         self.copy_action.setEnabled(
             has_selected_rects
+            and single_view_active
         )
 
         self.update_bulk_paste_actions_state()
 
     def update_bulk_paste_actions_state(self):
+        # 複数枚表示側の一括貼り付けは
+        # 操作対象の整理が完了するまで無効にする
+        if (
+            self.central_view_stack.currentWidget()
+            is self.multi_page_scroll
+        ):
+            self.paste_selected_pages_action.setEnabled(
+                False
+            )
+
+            self.paste_all_pages_action.setEnabled(
+                False
+            )
+
+            return
+
         # コピー済みの切り抜き枠があるか
         has_copied_rects = bool(
             self.preview_area.copied_rects
@@ -7889,6 +8111,138 @@ class MainWindow(QMainWindow):
 
 
 
+    def record_page_rect_undo_state(
+        self,
+        page_index,
+        canvas,
+        before_state=None,
+        after_state=None,
+    ):
+        """指定ページとキャンバスの編集状態を履歴へ登録する。"""
+
+        # 一括貼り付け中は通常の枠編集として登録しない
+        if self.bulk_paste_in_progress:
+            return False
+
+        if (
+            type(page_index) is not int
+            or not 0 <= page_index < len(self.image_paths)
+        ):
+            return False
+
+        if canvas is None:
+            return False
+
+        # 編集前状態が指定されていない場合は
+        # 従来どおりキャンバスのUndo履歴から取得する
+        if before_state is None:
+            if not canvas.undo_stack:
+                return False
+
+            before_state = canvas.undo_stack[-1]
+
+        if not isinstance(before_state, dict):
+            return False
+
+        if (
+            after_state is not None
+            and not isinstance(after_state, dict)
+        ):
+            return False
+
+        import copy
+        import uuid
+
+        # 編集前・編集後の状態を独立させる
+        before_state = copy.deepcopy(
+            before_state
+        )
+
+        if after_state is not None:
+            after_state = copy.deepcopy(
+                after_state
+            )
+
+        page_item = self.page_list.item(
+            page_index
+        )
+
+        if page_item is None:
+            return False
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        page_id = page_item.data(
+            page_id_role
+        )
+
+        if not page_id:
+            page_id = uuid.uuid4().hex
+
+            page_item.setData(
+                page_id_role,
+                page_id,
+            )
+
+        # 同じページの直前の編集結果を確定する
+        previous_entry = self.undo_history.peek_undo()
+
+        if (
+            previous_entry is not None
+            and previous_entry.get("type") == "rect_edit"
+            and previous_entry.get("page_id") == page_id
+            and previous_entry.get("after") is None
+        ):
+            previous_entry["after"] = copy.deepcopy(
+                before_state
+            )
+
+            print(
+                "[UNDO SNAPSHOT COMPLETED] "
+                f"after={len(previous_entry['after']['rects'])}"
+            )
+
+        entry = {
+            "type": "rect_edit",
+            "page_id": page_id,
+            "page_index": page_index,
+            "image_path": self.image_paths[page_index],
+            "before": before_state,
+        }
+
+        # 編集後状態が指定されている場合は
+        # 編集前・編集後の状態を同時に登録する
+        if after_state is not None:
+            entry["after"] = after_state
+
+        self._canvas_undo_events.append(
+            entry
+        )
+
+        if len(self._canvas_undo_events) > 30:
+            self._canvas_undo_events.pop(0)
+
+        # 共通Undo履歴にも登録する
+        self.undo_history.record(
+            copy.deepcopy(
+                self._canvas_undo_events[-1]
+            )
+        )
+
+        latest_entry = self.undo_history.peek_undo()
+
+        print(
+            "[UNDO HISTORY RECORD]",
+            latest_entry["type"],
+        )
+
+        self.update_edit_menu_state()
+
+        return True
+
+
     def get_page_edit_state(self, page_index):
         """指定ページの保存済み編集状態を取得する。"""
         if not (
@@ -7992,13 +8346,13 @@ class MainWindow(QMainWindow):
         return True
 
 
-    def sync_registered_multi_page_edit_state(
+    def is_registered_multi_page_canvas(
         self,
         page_index,
         page_id,
         canvas,
     ):
-        """現在有効なページとキャンバスだけを同期する。"""
+        """現在有効なページとキャンバスの組み合わせを確認する。"""
 
         # 1枚表示中に届いた古い通知は処理しない
         if (
@@ -8032,7 +8386,7 @@ class MainWindow(QMainWindow):
             Qt.ItemDataRole.UserRole.value + 1
         )
 
-        # 同じページ番号でも別の画像なら保存しない
+        # 同じページ番号でも別の画像なら処理しない
         if page_item.data(page_id_role) != page_id:
             return False
 
@@ -8049,6 +8403,305 @@ class MainWindow(QMainWindow):
         if current_canvas is not canvas:
             return False
 
+        return True
+
+    def is_registered_multi_page_history_available(
+        self,
+        page_index,
+        page_id,
+        canvas,
+        action,
+    ):
+        """複数枚表示側で共通Undo/Redoを利用できるか判定する。"""
+
+        if not self.is_registered_multi_page_canvas(
+            page_index,
+            page_id,
+            canvas,
+        ):
+            return False
+
+        if self.bulk_paste_in_progress:
+            return False
+
+        if action == "undo":
+            entry = self.undo_history.peek_undo()
+
+        elif action == "redo":
+            entry = self.undo_history.peek_redo()
+
+        else:
+            return False
+
+        if not isinstance(entry, dict):
+            return False
+
+        operation_type = entry.get("type")
+
+        # 共通履歴に登録されているページ操作
+        if operation_type in (
+            "page_delete",
+            "bulk_paste",
+        ):
+            return True
+
+        # 通常の枠編集は履歴が確定している場合のみ有効
+        return (
+            operation_type == "rect_edit"
+            and isinstance(entry.get("before"), dict)
+            and isinstance(entry.get("after"), dict)
+            and bool(entry.get("page_id"))
+        )
+
+    def dispatch_registered_multi_page_history_action(
+        self,
+        page_index,
+        page_id,
+        canvas,
+        action,
+    ):
+        """複数枚表示側のUndo/Redoを共通処理へ渡す。"""
+
+        if not self.is_registered_multi_page_canvas(
+            page_index,
+            page_id,
+            canvas,
+        ):
+            # 無効なキャンバスの個別履歴を実行させない
+            return True
+
+        if self.bulk_paste_in_progress:
+            return True
+
+        if action == "undo":
+            self.undo_with_page_fallback()
+
+        elif action == "redo":
+            self.redo_with_page_fallback()
+
+        # PhotoCanvas側の個別Undo/Redoへ処理を渡さない
+        return True
+
+    def refresh_multi_page_canvas_from_saved_state(
+        self,
+        page_index,
+    ):
+        """保存済み編集状態を複数枚表示側へ反映する。"""
+
+        # 複数枚表示中でなければ更新する必要はない
+        if (
+            self.central_view_stack.currentWidget()
+            is not self.multi_page_scroll
+        ):
+            return True
+
+        if (
+            type(page_index) is not int
+            or not 0 <= page_index < len(self.image_paths)
+        ):
+            return False
+
+        canvas = self.multi_page_overview.get_page_canvas(
+            page_index
+        )
+
+        # 閲覧専用ページなど、編集用キャンバスが
+        # 存在しない場合は更新不要
+        if canvas is None:
+            return True
+
+        page_item = self.page_list.item(
+            page_index
+        )
+
+        if page_item is None:
+            return False
+
+        page_id_role = (
+            Qt.ItemDataRole.UserRole.value + 1
+        )
+
+        page_id = page_item.data(
+            page_id_role
+        )
+
+        # 現在登録されているキャンバスであることを確認
+        if not self.is_registered_multi_page_canvas(
+            page_index,
+            page_id,
+            canvas,
+        ):
+            return False
+
+        state = self.get_page_edit_state(
+            page_index
+        )
+
+        if not isinstance(state, dict):
+            return False
+
+        # 復元処理を新しい編集として扱わないようにする
+        previous_blocked = canvas.blockSignals(
+            True
+        )
+
+        try:
+            canvas.restore_edit_state(
+                state
+            )
+
+        finally:
+            canvas.blockSignals(
+                previous_blocked
+            )
+
+        # 復元前の個別履歴や未確定状態を残さない
+        canvas.undo_stack.clear()
+        canvas.redo_stack.clear()
+
+        canvas._pending_multi_page_undo_state = None
+
+        return True
+
+    def finalize_registered_multi_page_undo_state(
+        self,
+        page_index,
+        page_id,
+        canvas,
+    ):
+        """複数枚表示側の編集が完了したときにUndo履歴を確定する。"""
+
+        # 現在登録されているキャンバスであることを確認
+        if not self.is_registered_multi_page_canvas(
+            page_index,
+            page_id,
+            canvas,
+        ):
+            return False
+
+        if self.bulk_paste_in_progress:
+            return False
+
+        pending = getattr(
+            canvas,
+            "_pending_multi_page_undo_state",
+            None,
+        )
+
+        # 編集前状態がない場合は履歴を登録しない
+        if pending is None:
+            return True
+
+        if not isinstance(pending, dict):
+            return False
+
+        if pending.get("page_id") != page_id:
+            return False
+
+        before_state = pending.get(
+            "before"
+        )
+
+        if not isinstance(before_state, dict):
+            return False
+
+        # 編集後の状態を取得する
+        after_state = canvas.capture_edit_state()
+
+        if not isinstance(after_state, dict):
+            return False
+
+        # 編集前後に変化がなければ履歴を登録しない
+        if before_state == after_state:
+            canvas._pending_multi_page_undo_state = None
+            return True
+
+        # 編集前・編集後の状態を共通Undo履歴へ登録する
+        recorded = self.record_page_rect_undo_state(
+            page_index,
+            canvas,
+            before_state=before_state,
+            after_state=after_state,
+        )
+
+        if not recorded:
+            return False
+
+        # 登録成功後に一時保持していた状態を解除する
+        canvas._pending_multi_page_undo_state = None
+
+        # 非表示の1枚表示側に残っている
+        # 古い個別履歴を誤って実行させない
+        self.preview_area.undo_stack.clear()
+        self.preview_area.redo_stack.clear()
+
+        # 従来方式の一括貼り付け履歴も整理する
+        self.clear_bulk_paste_undo_on_rect_change()
+
+        # 履歴整理後のメニュー有効状態を更新する
+        self.update_edit_menu_state()
+
+        return True
+
+    def record_registered_multi_page_undo_state(
+        self,
+        page_index,
+        page_id,
+        canvas,
+    ):
+        """複数枚表示側の編集前状態を履歴登録のため一時保持する。"""
+
+        if not self.is_registered_multi_page_canvas(
+            page_index,
+            page_id,
+            canvas,
+        ):
+            return False
+
+        if self.bulk_paste_in_progress:
+            return False
+
+        if not canvas.undo_stack:
+            return False
+
+        import copy
+
+        before_state = copy.deepcopy(
+            canvas.undo_stack[-1]
+        )
+
+        if not isinstance(before_state, dict):
+            return False
+
+        # 実際の編集が完了するまで共通履歴には登録しない
+        canvas._pending_multi_page_undo_state = {
+            "page_id": page_id,
+            "before": before_state,
+        }
+
+        # 編集前状態の一時保持に成功したため、
+        # 複数枚表示側の個別履歴は残さない
+        canvas.undo_stack.clear()
+        canvas.redo_stack.clear()
+
+        return True
+
+
+    def sync_registered_multi_page_edit_state(
+        self,
+        page_index,
+        page_id,
+        canvas,
+    ):
+        """現在有効なページとキャンバスだけを同期する。"""
+
+        if not self.is_registered_multi_page_canvas(
+            page_index,
+            page_id,
+            canvas,
+        ):
+            return False
+
         # すべての安全確認が通った場合のみ同期する
         if not self.sync_multi_page_edit_state(
             page_index,
@@ -8059,6 +8712,22 @@ class MainWindow(QMainWindow):
         # 編集状態の保存・同期に成功した場合のみ、
         # プロジェクトを未保存状態として扱う
         self.mark_project_modified()
+
+        # 編集データの同期成功後にUndo履歴を確定する
+        history_finalized = (
+            self.finalize_registered_multi_page_undo_state(
+                page_index,
+                page_id,
+                canvas,
+            )
+        )
+
+        if not history_finalized:
+            print(
+                "[MULTI PAGE UNDO FINALIZE FAILED] "
+                f"page={page_index} "
+                f"page_id={page_id}"
+            )
 
         if page_index == self.current_page_index:
             import copy
@@ -8083,7 +8752,7 @@ class MainWindow(QMainWindow):
 
             self.update_export_button_state()
 
-        return True
+        return history_finalized
 
 
     def save_current_page_rects(self):
@@ -11126,6 +11795,23 @@ class MainWindow(QMainWindow):
             self.undo_common_bulk_paste()
             return
 
+        # 複数枚表示中は、非表示の1枚表示側の
+        # 個別Undo履歴ではなく共通履歴を使用する
+        if (
+            self.central_view_stack.currentWidget()
+            is self.multi_page_scroll
+        ):
+            if (
+                entry is not None
+                and entry.get("type") == "rect_edit"
+                and isinstance(entry.get("before"), dict)
+                and isinstance(entry.get("after"), dict)
+                and bool(entry.get("page_id"))
+            ):
+                self.undo_last_action()
+
+            return
+
         # 従来の一括貼り付け履歴も引き続き利用する
         if self.has_bulk_paste_undo():
             self.undo_bulk_paste_if_available()
@@ -11219,8 +11905,13 @@ class MainWindow(QMainWindow):
             if target_row < 0:
                 return
 
-            # 編集後の状態をRedo用に確保する
-            if target_row == self.current_page_index:
+            # 編集後の状態が未確定の場合に限り、
+            # 現在ページの状態をRedo用に確保する
+            if not isinstance(entry.get("after"), dict):
+                if target_row != self.current_page_index:
+                    # 別ページの未確定状態は取得しない
+                    return
+
                 entry["after"] = copy.deepcopy(
                     {
                         "rects": self.preview_area.rects,
@@ -11231,9 +11922,6 @@ class MainWindow(QMainWindow):
                         "mosaic_angles": self.preview_area.mosaic_rect_angles,
                     }
                 )
-            elif not isinstance(entry.get("after"), dict):
-                # 編集後の状態が未確定なら実行しない
-                return
 
             # 編集元のページへ移動する
             if target_row != self.current_page_index:
@@ -11275,6 +11963,18 @@ class MainWindow(QMainWindow):
 
             # 復元が成功した後に履歴を移動
             self.undo_history.commit_undo()
+
+            # 復元された編集状態を複数枚表示側にも反映する
+            if not self.refresh_multi_page_canvas_from_saved_state(
+                target_row
+            ):
+                print(
+                    "[MULTI PAGE UNDO REFRESH FAILED] "
+                    f"page={target_row + 1}"
+                )
+
+            # Undo成功後のメニュー有効状態を更新する
+            self.update_edit_menu_state()
 
             print(
                 "[COMMON UNDO EXECUTED] "
@@ -11452,6 +12152,23 @@ class MainWindow(QMainWindow):
             self.redo_common_bulk_paste()
             return
 
+        # 複数枚表示中は、非表示の1枚表示側の
+        # 個別Redo履歴ではなく共通履歴を使用する
+        if (
+            self.central_view_stack.currentWidget()
+            is self.multi_page_scroll
+        ):
+            if (
+                entry is not None
+                and entry.get("type") == "rect_edit"
+                and isinstance(entry.get("before"), dict)
+                and isinstance(entry.get("after"), dict)
+                and bool(entry.get("page_id"))
+            ):
+                self.redo_last_rect_edit()
+
+            return
+
         # PhotoCanvasのRedo履歴があれば従来処理を優先
         if self.preview_area.redo_stack:
             self.preview_area.redo()
@@ -11566,6 +12283,18 @@ class MainWindow(QMainWindow):
 
         # 復元が成功した場合だけ履歴を移動する
         self.undo_history.commit_redo()
+
+        # 復元された編集状態を複数枚表示側にも反映する
+        if not self.refresh_multi_page_canvas_from_saved_state(
+            target_row
+        ):
+            print(
+                "[MULTI PAGE REDO REFRESH FAILED] "
+                f"page={target_row + 1}"
+            )
+
+        # Redo成功後のメニュー有効状態を更新する
+        self.update_edit_menu_state()
 
         print(
             "[COMMON REDO EXECUTED] "
@@ -11784,6 +12513,71 @@ class MainWindow(QMainWindow):
 
         return pixmap
 
+    def get_or_load_edit_pixmap(
+        self,
+        file_path,
+    ):
+        """編集用の元画像をキャッシュから取得、または読み込む。"""
+
+        path = Path(file_path)
+
+        pixmap = self.get_cached_pixmap(
+            path
+        )
+
+        if pixmap is not None:
+            return pixmap
+
+        try:
+            with Image.open(
+                path
+            ) as source_image:
+                image = source_image.convert(
+                    "RGB"
+                )
+
+                w, h = image.size
+
+                data = image.tobytes(
+                    "raw",
+                    "RGB",
+                )
+
+                qimage = QImage(
+                    data,
+                    w,
+                    h,
+                    w * 3,
+                    QImage.Format.Format_RGB888,
+                )
+
+                pixmap = QPixmap.fromImage(
+                    qimage
+                )
+
+        except Exception:
+            print(
+                "=" * 60
+            )
+
+            traceback.print_exc()
+
+            print(
+                "=" * 60
+            )
+
+            return None
+
+        if pixmap.isNull():
+            return None
+
+        self.store_pixmap_cache(
+            path,
+            pixmap,
+        )
+
+        return pixmap
+
     def load_image(self, file_path):
         path = Path(
             file_path
@@ -11804,56 +12598,14 @@ class MainWindow(QMainWindow):
             return
 
         # ---------------------------------
-        # キャッシュを確認
+        # 共通処理から編集用画像を取得する
         # ---------------------------------
-        pixmap = self.get_cached_pixmap(
+        pixmap = self.get_or_load_edit_pixmap(
             path
         )
 
         if pixmap is None:
-            try:
-                with Image.open(
-                    path
-                ) as source_image:
-                    image = source_image.convert(
-                        "RGB"
-                    )
-
-                    w, h = image.size
-
-                    data = image.tobytes(
-                        "raw",
-                        "RGB",
-                    )
-
-                    qimage = QImage(
-                        data,
-                        w,
-                        h,
-                        w * 3,
-                        QImage.Format.Format_RGB888,
-                    )
-
-                    pixmap = QPixmap.fromImage(
-                        qimage
-                    )
-
-            except Exception:
-                print(
-                    "=" * 60
-                )
-
-                traceback.print_exc()
-
-                print(
-                    "=" * 60
-                )
-                return
-
-            self.store_pixmap_cache(
-                path,
-                pixmap,
-            )
+            return
 
         self.current_image_path = str(
             path
@@ -11871,11 +12623,9 @@ class MainWindow(QMainWindow):
         )
 
         # ---------------------------------
-        # 画像読み込み後は編集・書き出しを有効化
+        # 表示モードに応じて編集・書き出しを有効化
         # ---------------------------------
-        self.edit_group.setEnabled(
-            True
-        )
+        self.update_edit_group_for_view_mode()
 
         self.save_button.setEnabled(
             True
@@ -12962,6 +13712,31 @@ class MainWindow(QMainWindow):
             )
 
     def save_crops(self):
+        """表示状態を整えてから書き出し処理を開始する。"""
+
+        if self.export_preparing:
+            return
+
+        self.export_preparing = True
+
+        try:
+            # 直接編集の試験段階では、
+            # 1枚表示へ戻してから書き出す
+            if (
+                self.central_view_stack.currentWidget()
+                is self.multi_page_scroll
+            ):
+                self.set_central_view_mode(
+                    "single"
+                )
+
+            self._save_crops_impl()
+
+        finally:
+            self.export_preparing = False
+
+
+    def _save_crops_impl(self):
         self.save_button.setEnabled(False)
 
         self.save_button.setText(
